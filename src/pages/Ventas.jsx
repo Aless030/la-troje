@@ -261,11 +261,6 @@ export default function Ventas() {
 
   const esCortesia = form.formaPago === "cortesia";
 
-  const meserosPrevios = useMemo(() => {
-    const nombres = new Set(ventas.map((v) => v.mesero).filter(Boolean));
-    return Array.from(nombres);
-  }, [ventas]);
-
   const cajerasPrevias = useMemo(() => {
     const nombres = new Set(ventas.map((v) => v.cajera).filter(Boolean));
     return Array.from(nombres);
@@ -332,7 +327,7 @@ export default function Ventas() {
     // Botella con acompañante (Fernet → Coca Cola, etc.): se descuenta también el acompañante.
     // `opcional`: si no hay stock del acompañante, la venta no se bloquea.
     const p = productos.find((x) => x.id === linea.productoId);
-    if (p?.acompananteId && p.acompananteId !== p.id) {
+    if (linea.unidad === "Botella" && p?.acompananteId && p.acompananteId !== p.id) {
       const por = Number(p.acompananteCantidad) || 1;
       return [principal, { productoId: p.acompananteId, cantidad: principal.cantidad * por, opcional: true }];
     }
@@ -365,14 +360,6 @@ export default function Ventas() {
     ]);
     return Array.from(nombres).sort((a, b) => a.localeCompare(b, "es"));
   }, [cajerasPrevias, aperturasCaja]);
-
-  const meserosAperturaPrevios = useMemo(() => {
-    const nombres = new Set(meserosPrevios);
-    aperturasCaja.forEach((a) => {
-      (a.meseros || []).forEach((m) => nombres.add(m));
-    });
-    return Array.from(nombres).sort((a, b) => a.localeCompare(b, "es"));
-  }, [meserosPrevios, aperturasCaja]);
 
   // Las ventas se ven por EVENTO (la noche completa), no por fecha: así lo vendido
   // después de medianoche sigue en el evento de la noche y no se mezcla con "hoy".
@@ -790,8 +777,8 @@ export default function Ventas() {
           <div className="formulario__fila">
             <label>
               Meseros del turno
-              <input list="meseros-apertura-lista" value={aperturaForm.meseros} onChange={(e) => setAperturaForm((f) => ({ ...f, meseros: e.target.value }))} placeholder="Ej: Carla, José, Luis" required />
-              <datalist id="meseros-apertura-lista">{meserosAperturaPrevios.map((m) => <option key={m} value={m} />)}</datalist>
+              {/* Sin sugerencias: no se guardan ni se ofrecen nombres de turnos anteriores. */}
+              <input name="meseros-del-turno" autoComplete="off" autoCorrect="off" autoCapitalize="words" spellCheck={false} value={aperturaForm.meseros} onChange={(e) => setAperturaForm((f) => ({ ...f, meseros: e.target.value }))} placeholder="Ej: Carla, José, Luis" required />
             </label>
           </div>
           {mensajeApertura && <div className="formulario__error">{mensajeApertura}</div>}

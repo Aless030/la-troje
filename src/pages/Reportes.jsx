@@ -5,9 +5,9 @@ import { esSoloLectura } from "../utils/permisos";
 import { descargarCSV } from "../utils/csv";
 import { descargarPDF } from "../utils/pdf";
 import { descargarXLSX } from "../utils/xlsx";
-import { eventoDeRegistro, listarEventos, mapaAperturas, nombreArchivoEvento } from "../utils/Evento";
+import { eventoDeApertura, eventoDeRegistro, listarEventos, mapaAperturas, nombreArchivoEvento } from "../utils/Evento";
+import { CAMPOS_TODOS, construirFlujos, saldosDeEvento, ventanaDeEvento } from "../utils/saldos";
 import { BARRAS, etiquetaBarra, stockTotal } from "../utils/barras";
-import { saldosDelEvento } from "../utils/saldos";
 
 // Redondea para no mostrar 2.9999999 por las fracciones de botella.
 const redondear = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -16,7 +16,7 @@ const TODOS = "todos";
 const FAMILIA_TRAGOS = "Tragos"; // los tragos del recetario no son un producto de inventario
 
 export default function Reportes() {
-  const { ventas, ventasTodas, productos, aperturasCaja, cierres, ajustesInventario, registrarAjusteInventario, eliminarAjusteInventario, movimientosBarra, comprasInventario, actualizarProducto } = useData();
+  const { ventas, ventasTodas, productos, aperturasCaja, cierres, ajustesInventario, registrarAjusteInventario, eliminarAjusteInventario, movimientosBarra = [], comprasInventario = [] } = useData();
   // El socio auxiliar solo mira: no ve la pestaña de ajustes (que escribe en el inventario).
   const { perfil } = useAuth();
   const soloLectura = esSoloLectura(perfil?.rol);
@@ -34,8 +34,6 @@ export default function Reportes() {
   const [aperturas, setAperturas] = useState({});
   const [saldosAjuste, setSaldosAjuste] = useState({});
   const [guardandoAjuste, setGuardandoAjuste] = useState(false);
-  // Al guardar el ajuste, el saldo contado pasa a ser el stock de la barra (solo con una barra elegida).
-  const [aplicarSaldo, setAplicarSaldo] = useState(true);
   const [mensajeAjuste, setMensajeAjuste] = useState("");
 
   const aperturasPorId = useMemo(() => mapaAperturas(aperturasCaja), [aperturasCaja]);
@@ -101,21 +99,28 @@ export default function Reportes() {
   const textoBarra = barraDef ? ` — ${barraDef.etiqueta}` : "";
   const sufijoBarra = barraDef ? `-${barraDef.valor}` : "";
 
-  // Saldos por producto del evento elegido (y de la barra elegida, o de todas): apertura =
-  // saldo con el que cerró el evento anterior, + entradas, − venta = saldo.
-  const saldosEvento = useMemo(
-    () =>
-      saldosDelEvento({
-        eventoId,
-        barraValor: barraDef ? barraDef.valor : null,
-        productos,
-        aperturas: aperturasCaja,
-        ventasEvento,
-        movimientosBarra,
-        comprasInventario,
-      }),
-    [eventoId, barraDef, productos, aperturasCaja, ventasEvento, movimientosBarra, comprasInventario]
+  // --- Saldos por evento: apertura, entradas, salidas, vendido y saldo final (se arrastran de un evento al siguiente) ---
+  const flujosPorProducto = useMemo(
+    () => construirFlujos({ ventas, movimientosBarra, comprasInventario }),
+    [ventas, movimientosBarra, comprasInventario]
   );
+  // Con "Todos los eventos" no hay un solo cierre: se usa el evento más reciente con ventas.
+  const eventoParaSaldos = eventoActual || eventos.find((e) => e.id === eventoConVentas) || eventos[0] || null;
+  const camposSaldo = barraDef ? [barraDef.campo] : CAMPOS_TODOS;
+  const saldosEvento = useMemo(() => {
+    if (!eventoParaSaldos) return {};
+    const ventana = ventanaDeEvento({
+      evento: eventoParaSaldos,
+      aperturas: aperturasCaja,
+      ventas: ventasTodas,
+      eventoIdDe: {
+        apertura: (a) => eventoDeApertura(a).id,
+        registro: (v) => eventoDeRegistro(v, aperturasPorId).id,
+      },
+    });
+    return saldosDeEvento({ productos, flujosPorProducto, campos: camposSaldo, ventana });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eventoParaSaldos, aperturasCaja, ventasTodas, aperturasPorId, productos, flujosPorProducto, barraActiva]);
 
   const ventasFiltradas = useMemo(
     () =>
@@ -183,17 +188,20 @@ export default function Reportes() {
               (v.producto || "").trim().toLowerCase()
         );
 
-        // Saldo del EVENTO elegido: apertura (lo que dejó el evento anterior) − venta.
-        // Si el evento es anterior a este control (sin fotos de stock), se muestra la existencia actual.
-        const saldoEv = productoInventario ? saldosEvento.porProducto[productoInventario.id] : null;
-        const existenciaActual = productoInventario
-          ? redondear(barraDef ? productoInventario[barraDef.campo] : stockTotal(productoInventario))
-          : 0;
         mapa[clave] = {
           producto: clave,
           cantidad: 0,
-          apertura: v.recetaId ? "—" : saldosEvento.disponible ? redondear(saldoEv ? saldoEv.apertura + saldoEv.entradas : 0) : "—",
-          existencia: v.recetaId ? "—" : saldosEvento.disponible ? redondear(saldoEv ? saldoEv.saldo : 0) : existenciaActual,
+          // Existencia (saldo): en la barra elegida, o en todo el bar (almacén + barras).
+          // Con un evento elegido: lo que tenía al abrir y lo que quedó al cerrar ESE evento
+          // (el saldo se arrastra: lo que queda de un evento es la apertura del siguiente).
+          apertura: v.recetaId || !productoInventario || !eventoActual ? "—" : saldosEvento[productoInventario.id]?.apertura ?? "—",
+          existencia: v.recetaId
+            ? "—"
+            : productoInventario
+            ? eventoActual && saldosEvento[productoInventario.id]
+              ? saldosEvento[productoInventario.id].final
+              : redondear(barraDef ? productoInventario[barraDef.campo] : stockTotal(productoInventario))
+            : 0,
           total: 0,
         };
       }
@@ -205,7 +213,7 @@ export default function Reportes() {
     return Object.values(mapa)
       .map((f) => ({ ...f, cantidad: redondear(f.cantidad), total: redondear(f.total) }))
       .sort((a, b) => b.cantidad - a.cantidad);
-  }, [ventasPagadas, productos, barraDef, saldosEvento]);
+  }, [ventasPagadas, productos, barraDef, saldosEvento, eventoActual]);
 
   const saldos = useMemo(() => {
     const totalQr = ventasFiltradas.reduce((s, v) => s + (v.montoQr || 0), 0);
@@ -303,9 +311,7 @@ export default function Reportes() {
   // Venta total por producto en el evento elegido, para el ajuste de inventario.
   const ventaPorProducto = useMemo(() => {
     const mapa = {};
-    ventasEvento
-      .filter((v) => barraActiva === TODOS || v.barra === barraActiva)
-      .forEach((v) => {
+    ventasEvento.forEach((v) => {
       // Un trago gasta cada ingrediente de su receta (en fracciones de botella);
       // un producto normal gasta su cantidad.
       if (Array.isArray(v.consumo) && v.consumo.length > 0) {
@@ -317,24 +323,14 @@ export default function Reportes() {
       }
     });
     return mapa;
-  }, [ventasEvento, barraActiva]);
+  }, [ventasEvento]);
 
   const filasAjuste = useMemo(() => {
     return productos.map((p) => {
-      // Apertura: lo que dejó el evento anterior en la barra (foto al abrir la caja + entradas).
-      // Sin foto (evento viejo) se usa el stock actual de la barra, o el almacén si no hay barra.
-      const sEv = saldosEvento.porProducto[p.id];
-      const aperturaAuto = saldosEvento.disponible
-        ? (sEv ? sEv.apertura + sEv.entradas : 0)
-        : barraDef
-        ? Number(p[barraDef.campo]) || 0
-        : Number(p.stock) || 0;
-      const kAp = `${eventoId}|${barraActiva}|${p.id}`;
-      const apertura = redondear(aperturas[kAp] !== undefined && aperturas[kAp] !== "" ? Number(aperturas[kAp]) || 0 : aperturaAuto);
+      const apertura = redondear(aperturas[p.id] !== undefined ? Number(aperturas[p.id]) || 0 : Number(p.stock) || 0);
       const venta = redondear(ventaPorProducto[p.id] || 0);
       const final = redondear(apertura - venta);
-      const kSa = `${eventoId}|${barraActiva}|${p.id}`;
-      const saldo = redondear(saldosAjuste[kSa] !== undefined && saldosAjuste[kSa] !== "" ? Number(saldosAjuste[kSa]) : final);
+      const saldo = redondear(saldosAjuste[p.id] !== undefined && saldosAjuste[p.id] !== "" ? Number(saldosAjuste[p.id]) : final);
       const diferencia = redondear(final - saldo);
       return {
         productoId: p.id,
@@ -348,7 +344,7 @@ export default function Reportes() {
         diferencia,
       };
     });
-  }, [productos, aperturas, saldosAjuste, ventaPorProducto, saldosEvento, barraDef, eventoId, barraActiva]);
+  }, [productos, aperturas, saldosAjuste, ventaPorProducto]);
 
   async function guardarAjusteInventario() {
     setGuardandoAjuste(true);
@@ -360,7 +356,6 @@ export default function Reportes() {
             fecha: new Date().toISOString(),
             evento: eventoActual ? eventoActual.nombre : "Todos los eventos",
             eventoId: eventoActual ? eventoActual.id : null,
-            barra: barraDef ? barraDef.valor : "todas",
             productoId: f.productoId,
             producto: f.producto,
             unidad: f.unidad,
@@ -373,22 +368,7 @@ export default function Reportes() {
           })
         )
       );
-      // El saldo contado pasa a ser el stock real de la barra: así el siguiente evento abre con él.
-      let corregidos = 0;
-      if (aplicarSaldo && barraDef) {
-        const cambios = filasAjuste.filter((f) => {
-          const v = saldosAjuste[`${eventoId}|${barraActiva}|${f.productoId}`];
-          if (v === undefined || v === "") return false;
-          const p = productos.find((x) => x.id === f.productoId);
-          return p && Math.abs(redondear(p[barraDef.campo]) - f.saldo) > 0.001;
-        });
-        await Promise.all(cambios.map((f) => actualizarProducto(f.productoId, { [barraDef.campo]: Math.max(0, f.saldo) })));
-        corregidos = cambios.length;
-      }
-      setMensajeAjuste(
-        "Ajuste de inventario guardado. Puedes revisarlo en el historial de abajo." +
-          (corregidos ? ` Se corrigió el stock de ${barraDef.etiqueta} en ${corregidos} producto(s) con el saldo contado.` : "")
-      );
+      setMensajeAjuste("Ajuste de inventario guardado. Puedes revisarlo en el historial de abajo.");
     } catch (err) {
       console.error(err);
       setMensajeAjuste("No se pudo guardar el ajuste. Intenta de nuevo.");
@@ -396,6 +376,17 @@ export default function Reportes() {
       setGuardandoAjuste(false);
     }
   }
+
+  // Una fila por producto con movimiento o saldo en el evento (ordenada por familia y nombre).
+  const filasSaldos = useMemo(
+    () =>
+      productos
+        .filter((p) => familiaActiva === TODOS || (p.familia || "Licores") === familiaActiva)
+        .map((p) => ({ producto: p.nombre, familia: p.familia || "Licores", ...(saldosEvento[p.id] || { apertura: 0, entradas: 0, salidas: 0, vendido: 0, final: 0 }) }))
+        .filter((f) => f.apertura || f.entradas || f.salidas || f.vendido || f.final)
+        .sort((a, b) => a.familia.localeCompare(b.familia, "es") || a.producto.localeCompare(b.producto, "es")),
+    [productos, saldosEvento, familiaActiva]
+  );
 
   const configuraciones = {
     mesero: {
@@ -422,12 +413,25 @@ export default function Reportes() {
       titulo: "Por producto",
       columnas: [
         { titulo: "Producto", clave: "producto" },
-        { titulo: barraDef ? `Apertura en ${barraDef.etiqueta}` : "Apertura (barras)", clave: "apertura" },
         { titulo: "Cantidad vendida", clave: "cantidad" },
-        { titulo: barraDef ? `Saldo en ${barraDef.etiqueta}` : "Saldo (barras)", clave: "existencia" },
+        { titulo: "Apertura (al empezar el evento)", clave: "apertura" },
+        { titulo: `${eventoActual ? "Saldo al cerrar el evento" : "Saldo actual"}${barraDef ? ` en ${barraDef.etiqueta}` : " (todo el bar)"}`, clave: "existencia" },
         { titulo: "Total Bs", clave: "total" },
       ],
       filas: porProducto,
+    },
+    saldos: {
+      titulo: `Saldos por evento${eventoParaSaldos ? " — " + eventoParaSaldos.etiqueta : ""}${textoBarra}`,
+      columnas: [
+        { titulo: "Producto", clave: "producto" },
+        { titulo: "Familia", clave: "familia" },
+        { titulo: "Apertura", clave: "apertura" },
+        { titulo: "Entradas (compras / reparto)", clave: "entradas" },
+        { titulo: "Salidas (bajas / reparto)", clave: "salidas" },
+        { titulo: "Vendido", clave: "vendido" },
+        { titulo: "Saldo final", clave: "final" },
+      ],
+      filas: filasSaldos,
     },
     comandas: {
       titulo: "Reporte de comandas",
@@ -673,6 +677,12 @@ export default function Reportes() {
           Por producto
         </button>
         <button
+          className={`pestañas__item ${vista === "saldos" ? "pestañas__item--activa" : ""}`}
+          onClick={() => setVista("saldos")}
+        >
+          Saldos por evento
+        </button>
+        <button
           className={`pestañas__item ${vista === "comandas" ? "pestañas__item--activa" : ""}`}
           onClick={() => setVista("comandas")}
         >
@@ -703,18 +713,10 @@ export default function Reportes() {
       {vista === "ajuste" && !soloLectura ? (
         <>
           <p className="texto-vacio">
-            La apertura viene sola: es el saldo con el que cerró el evento anterior en la barra elegida
-            (si hubo ingresos de distribución durante el evento, se suman). "Final" = apertura − venta del
-            evento en esa barra; al final escribe el saldo real contado y "Diferencia" (Final − Saldo) te
-            muestra faltantes o sobrantes. Elige una barra arriba para ajustar su inventario.
-            {saldosEvento.incompleto && " Este evento (o parte) es anterior al control de saldos: la apertura se toma del stock actual y puedes corregirla a mano."}
+            Ingresa la apertura (stock con el que empezó el evento) y, al final, el saldo real contado.
+            "Final" se calcula solo (apertura − venta del evento elegido); "Diferencia" es Final − Saldo,
+            para detectar faltantes o sobrantes.
           </p>
-          {barraDef && (
-            <label className="campo campo--check">
-              <input type="checkbox" checked={aplicarSaldo} onChange={(e) => setAplicarSaldo(e.target.checked)} />{" "}
-              Al guardar, dejar el saldo contado como stock de {barraDef.etiqueta} (el siguiente evento abre con él)
-            </label>
-          )}
           <section className="lista-reciente">
             {filasAjuste.length === 0 ? (
               <p className="texto-vacio">Todavía no hay productos cargados en inventario.</p>
@@ -743,9 +745,9 @@ export default function Reportes() {
                           type="number"
                           step="0.01"
                           className="celda-editable"
-                          value={aperturas[`${eventoId}|${barraActiva}|${f.productoId}`] ?? f.apertura}
+                          value={aperturas[f.productoId] ?? f.apertura}
                           onChange={(e) =>
-                            setAperturas((a) => ({ ...a, [`${eventoId}|${barraActiva}|${f.productoId}`]: e.target.value }))
+                            setAperturas((a) => ({ ...a, [f.productoId]: e.target.value }))
                           }
                         />
                       </td>
@@ -756,9 +758,9 @@ export default function Reportes() {
                           type="number"
                           step="0.01"
                           className="celda-editable"
-                          value={saldosAjuste[`${eventoId}|${barraActiva}|${f.productoId}`] ?? ""}
+                          value={saldosAjuste[f.productoId] ?? ""}
                           placeholder={f.final.toFixed(2)}
-                          onChange={(e) => setSaldosAjuste((s) => ({ ...s, [`${eventoId}|${barraActiva}|${f.productoId}`]: e.target.value }))}
+                          onChange={(e) => setSaldosAjuste((s) => ({ ...s, [f.productoId]: e.target.value }))}
                         />
                       </td>
                       <td>{f.diferencia.toFixed(2)}</td>
@@ -900,6 +902,14 @@ export default function Reportes() {
         </>
       ) : (
         <>
+          {vista === "saldos" && (
+            <p className="texto-vacio">
+              {eventoId === TODOS && eventoParaSaldos ? `Elige un evento arriba. Mientras tanto se muestra el más reciente: ${eventoParaSaldos.etiqueta}. ` : ""}
+              <strong>Apertura</strong> = lo que había al abrir la caja. <strong>Saldo final</strong> = apertura + entradas − salidas − vendido, y es la apertura del
+              evento siguiente (salvo que se haya repuesto mercadería entre medio). Si mides una barra, elige «Barra» arriba;
+              sin barra se suma almacén + las tres barras.
+            </p>
+          )}
           <section className="lista-reciente">
             {actual.filas.length === 0 ? (
               <p className="texto-vacio">

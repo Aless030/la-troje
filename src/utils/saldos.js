@@ -1,146 +1,99 @@
-// Saldos de inventario por EVENTO y por BARRA.
-//
-// El stock de cada barra (stockInterior, stockSemicubierto, stockPalmera) es un número
-// que vive en el producto y se va descontando con cada venta, así que ya "pasa" de un
-// evento al siguiente. Lo que faltaba era dejar constancia de cuánto había AL ABRIR y
-// AL CERRAR cada caja. Ahora cada apertura guarda una foto del stock de su barra
-// (stockApertura) y cada cierre otra (stockCierre). Con eso:
-//
-//   apertura del evento siguiente = saldo con el que cerró el evento anterior
-//   saldo = apertura + entradas (distribución/compras) − consumo de ventas
-//
-// Ej.: el evento anterior abrió con 5 y vendió 3 → cierra con 2 → el siguiente abre con 2.
-
 import { BARRAS, campoBarra } from "./barras";
-import { eventoDeApertura } from "./Evento";
 
-const r4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000;
+// Saldo de inventario por EVENTO (no solo "lo que hay hoy").
+// El inventario real se mueve con cada venta, compra, distribución y baja. Aquí se
+// reconstruye cuánto había en cualquier momento "rebobinando" desde lo que hay ahora:
+//   saldo en el momento T = existencia actual − (todo lo que entró después de T) + (todo lo que salió después de T)
+// Así: apertura del evento = saldo cuando abrió la caja; saldo final = saldo cuando terminó el evento.
+// Si el evento anterior terminó con 2, el siguiente abre con 2 (más lo que se haya repuesto entre medio).
 
-// Foto del stock de una barra: { productoId: cantidad }.
-export function fotoStockBarra(productos, barraValor) {
-  const campo = campoBarra(barraValor);
-  const foto = {};
-  (productos || []).forEach((p) => {
-    foto[p.id] = r4(p[campo]);
-  });
-  return foto;
-}
+export const CAMPOS_TODOS = ["stock", ...BARRAS.map((b) => b.campo)];
 
-// Lo que gastó una venta del inventario (un trago o vaso gasta fracciones de botella).
-function consumoDeVenta(v) {
-  if (Array.isArray(v.consumo) && v.consumo.length > 0) return v.consumo;
-  return [{ productoId: v.productoId, cantidad: v.cantidad }];
-}
+const ms = (f) => new Date(f).getTime() || 0;
 
-const enRango = (fecha, desdeMs, hastaMs) => {
-  const t = new Date(fecha).getTime();
-  return Number.isFinite(t) && t >= desdeMs && t <= hastaMs;
-};
-
-// Calcula, por producto, apertura / entradas / venta / final / saldo de un evento.
-// barraValor = null → suma de todas las barras que operaron en el evento.
-export function saldosDelEvento({
-  eventoId,
-  barraValor = null,
-  productos = [],
-  aperturas = [],
-  ventasEvento = [],
-  movimientosBarra = [],
-  comprasInventario = [],
-}) {
-  const vacio = { disponible: false, incompleto: false, porProducto: {} };
-  if (!eventoId || eventoId === "todos") return vacio;
-
-  const barras = barraValor ? [barraValor] : BARRAS.map((b) => b.valor);
+// Todos los cambios de stock con su hora: { t, campo, delta, tipo, par }
+//   tipo: "venta" | "entrada" | "salida"; par: la otra ubicación si es un traslado interno.
+export function construirFlujos({ ventas = [], movimientosBarra = [], comprasInventario = [] }) {
   const porProducto = {};
-  const fila = (id) => {
-    if (!porProducto[id]) porProducto[id] = { apertura: 0, entradas: 0, venta: 0, final: 0, saldo: 0, saldoReal: false };
-    return porProducto[id];
+  const poner = (productoId, f) => {
+    if (!productoId) return;
+    (porProducto[productoId] ||= []).push(f);
   };
 
-  let disponible = false;
-  let incompleto = false;
-  const ahora = Date.now();
+  ventas.forEach((v) => {
+    if (v.anulada) return;
+    const campo = campoBarra(v.barra);
+    const consumos = Array.isArray(v.consumo) && v.consumo.length > 0 ? v.consumo : [{ productoId: v.productoId, cantidad: v.cantidad }];
+    consumos.forEach((c) => poner(c.productoId, { t: ms(v.fecha), campo, delta: -Number(c.cantidad || 0), tipo: "venta" }));
+  });
 
-  barras.forEach((barra) => {
-    const aps = aperturas
-      .filter((a) => !a.duplicadaDe && a.barra === barra && eventoDeApertura(a).id === eventoId)
-      .sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
-    const hayVentas = ventasEvento.some((v) => v.barra === barra);
-    const primera = aps.find((a) => a.stockApertura);
-    if (!primera) {
-      // La barra vendió pero su apertura es anterior a esta función: no hay foto.
-      if (aps.length > 0 || hayVentas) incompleto = true;
-      return;
+  movimientosBarra.forEach((m) => {
+    const t = ms(m.fecha);
+    const cant = Number(m.cantidad || 0);
+    const origen = campoBarra(m.barra);
+    if (m.tipo === "ingreso") {
+      // Del almacén general a la barra.
+      poner(m.productoId, { t, campo: "stock", delta: -cant, tipo: "salida", par: origen });
+      poner(m.productoId, { t, campo: origen, delta: cant, tipo: "entrada", par: "stock" });
+    } else if (m.tipo === "traspaso") {
+      const destino = campoBarra(m.destino);
+      poner(m.productoId, { t, campo: origen, delta: -cant, tipo: "salida", par: destino });
+      poner(m.productoId, { t, campo: destino, delta: cant, tipo: "entrada", par: origen });
+    } else if (m.tipo === "baja") {
+      poner(m.productoId, { t, campo: origen, delta: -cant, tipo: "salida" });
     }
-    disponible = true;
+  });
 
-    const todasCerradas = aps.every((a) => a.estado === "cerrada");
-    const desde = new Date(primera.fecha).getTime();
-    const cierres = aps.filter((a) => a.estado === "cerrada" && a.cerradaEn).sort((a, b) => new Date(b.cerradaEn) - new Date(a.cerradaEn));
-    const ultimoCierre = cierres[0];
-    const hasta = todasCerradas && ultimoCierre ? new Date(ultimoCierre.cerradaEn).getTime() : ahora;
-    const campo = campoBarra(barra);
+  comprasInventario.forEach((c) => {
+    poner(c.productoId, { t: ms(c.fecha), campo: campoBarra(c.destino), delta: Number(c.cantidad || 0), tipo: "entrada" });
+  });
 
-    // Entradas netas a esta barra mientras estuvo en operación (distribución, traspasos, bajas, compras).
-    const entradas = {};
-    const sumar = (id, cant) => {
-      entradas[id] = (entradas[id] || 0) + cant;
-    };
-    movimientosBarra
-      .filter((m) => enRango(m.fecha, desde, hasta))
-      .forEach((m) => {
-        const cant = Number(m.cantidad || 0);
-        if (m.tipo === "ingreso" && m.barra === barra) sumar(m.productoId, cant);
-        else if (m.tipo === "traspaso") {
-          if (m.barra === barra) sumar(m.productoId, -cant);
-          if (m.destino === barra) sumar(m.productoId, cant);
-        } else if (m.tipo === "baja" && m.barra === barra) sumar(m.productoId, -cant);
-      });
-    comprasInventario
-      .filter((c) => c.destino === barra && enRango(c.fecha, desde, hasta))
-      .forEach((c) => sumar(c.productoId, Number(c.cantidad || 0)));
+  return porProducto;
+}
 
-    const venta = {};
-    ventasEvento
-      .filter((v) => v.barra === barra)
-      .forEach((v) => {
-        consumoDeVenta(v).forEach((c) => {
-          if (c.productoId) venta[c.productoId] = (venta[c.productoId] || 0) + Number(c.cantidad || 0);
-        });
-      });
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-    const fotoCierre = ultimoCierre?.stockCierre || null;
-    productos.forEach((p) => {
-      const apertura = Number(primera.stockApertura[p.id] || 0);
-      const ent = entradas[p.id] || 0;
-      const vta = venta[p.id] || 0;
-      if (!apertura && !ent && !vta && !(fotoCierre && fotoCierre[p.id]) && !(!todasCerradas && Number(p[campo] || 0))) return;
-      const f = fila(p.id);
-      f.apertura += apertura;
-      f.entradas += ent;
-      f.venta += vta;
-      f.final += apertura + ent - vta;
-      if (todasCerradas && fotoCierre) {
-        f.saldo += Number(fotoCierre[p.id] || 0);
-        f.saldoReal = true;
-      } else if (!todasCerradas) {
-        // Evento en curso: el saldo es lo que hay ahora en la barra.
-        f.saldo += Number(p[campo] || 0);
-        f.saldoReal = true;
-      } else {
-        f.saldo += apertura + ent - vta;
-      }
+// Saldo de UN producto en el momento t, sumando las ubicaciones `campos`.
+export function saldoEn(producto, flujos, campos, t) {
+  let saldo = campos.reduce((s, c) => s + Number(producto?.[c] || 0), 0);
+  (flujos || []).forEach((f) => {
+    if (f.t > t && campos.includes(f.campo)) saldo -= f.delta; // se deshace lo ocurrido después de t
+  });
+  return saldo;
+}
+
+// Apertura, entradas, salidas, vendido y saldo final de cada producto en un evento.
+// ventana = { inicio, fin } en milisegundos.
+export function saldosDeEvento({ productos, flujosPorProducto, campos, ventana }) {
+  const resultado = {};
+  productos.forEach((p) => {
+    const flujos = flujosPorProducto[p.id] || [];
+    const apertura = saldoEn(p, flujos, campos, ventana.inicio);
+    const final = saldoEn(p, flujos, campos, ventana.fin);
+    let entradas = 0, salidas = 0, vendido = 0;
+    flujos.forEach((f) => {
+      if (f.t <= ventana.inicio || f.t > ventana.fin || !campos.includes(f.campo)) return;
+      if (f.tipo === "venta") vendido += -f.delta;
+      else if (f.par && campos.includes(f.par)) return; // traslado entre ubicaciones incluidas: no cambia el total
+      else if (f.delta > 0) entradas += f.delta;
+      else salidas += -f.delta;
     });
+    resultado[p.id] = { apertura: r2(apertura), entradas: r2(entradas), salidas: r2(salidas), vendido: r2(vendido), final: r2(final) };
   });
+  return resultado;
+}
 
-  Object.values(porProducto).forEach((f) => {
-    f.apertura = r4(f.apertura);
-    f.entradas = r4(f.entradas);
-    f.venta = r4(f.venta);
-    f.final = r4(f.final);
-    f.saldo = r4(f.saldo);
-  });
-
-  return { disponible, incompleto, porProducto };
+// Cuándo empezó y terminó un evento: desde la primera apertura de caja hasta la última venta
+// o cierre. Si alguna caja sigue abierta, el evento llega hasta ahora.
+export function ventanaDeEvento({ evento, aperturas = [], ventas = [], eventoIdDe }) {
+  const delEvento = aperturas.filter((a) => eventoIdDe.apertura(a) === evento.id);
+  const ventasEv = ventas.filter((v) => eventoIdDe.registro(v) === evento.id);
+  const inicio = Math.min(
+    ...[...delEvento.map((a) => ms(a.fecha)), ...ventasEv.map((v) => ms(v.fecha)), ms(evento.inicio)].filter(Boolean)
+  );
+  const hayAbierta = delEvento.some((a) => a.estado !== "cerrada");
+  const fin = hayAbierta
+    ? Date.now()
+    : Math.max(...delEvento.map((a) => ms(a.cerradaEn)), ...ventasEv.map((v) => ms(v.fecha)), inicio);
+  return { inicio: Number.isFinite(inicio) ? inicio : 0, fin };
 }

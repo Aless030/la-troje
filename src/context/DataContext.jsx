@@ -18,7 +18,6 @@ import { db, ensureAuth } from "../firebase";
 import { buscarAperturasActivas } from "../utils/Turno";
 import { normalizarNombreEvento, resolverEventoParaApertura } from "../utils/Evento";
 import { BARRAS, campoBarra } from "../utils/barras";
-import { fotoStockBarra } from "../utils/saldos";
 
 const DataContext = createContext(null);
 
@@ -414,8 +413,6 @@ export function DataProvider({ children }) {
       ...apertura,
       evento,
       eventoId,
-      // Foto del stock de esta barra al abrir: es el "saldo anterior" del evento.
-      stockApertura: fotoStockBarra(productos, apertura.barra),
       estado: "abierta",
       creadoEn: serverTimestamp(),
     });
@@ -423,14 +420,9 @@ export function DataProvider({ children }) {
   }
 
   async function cerrarAperturaCaja(id, datosCierre = {}) {
-    // Foto del stock de la barra al cerrar: es el saldo que pasa al siguiente evento.
-    // (Las aperturas duplicadas se cierran sin foto.)
-    const ap = aperturasCaja.find((a) => a.id === id);
-    const foto = !datosCierre.duplicadaDe && ap ? { stockCierre: fotoStockBarra(productos, ap.barra) } : {};
     await updateDoc(doc(db, "aperturasCaja", id), {
       estado: "cerrada",
       cerradaEn: new Date().toISOString(),
-      ...foto,
       ...datosCierre,
     });
   }
