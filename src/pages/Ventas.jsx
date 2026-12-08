@@ -194,13 +194,15 @@ function BuscadorProducto({
 export default function Ventas() {
   const {
     productos, recetas, ventas, ventasTodas, aperturasCaja, gastosCaja,
-    registrarVenta, anularVentas, registrarAperturaCaja, registrarGastoCaja, registrarCierre, cerrarAperturaCaja
+    registrarVentas, anularVentas, registrarAperturaCaja, registrarGastoCaja, registrarCierre, cerrarAperturaCaja
   } = useData();
   const { perfil } = useAuth();
   const puedeAnularVentas = puedeAnular(perfil?.rol);
   const [anulando, setAnulando] = useState("");
   const [form, setForm] = useState(VACIO);
   const [enviando, setEnviando] = useState(false);
+  const loteRef = useRef(null); // id fijo del intento actual: un reintento no duplica ventas
+  const intentosRef = useRef(0);
   const [error, setError] = useState("");
   const [precioEditado, setPrecioEditado] = useState("");
   const [editandoPrecio, setEditandoPrecio] = useState(false);
@@ -646,6 +648,7 @@ export default function Ventas() {
     try {
       let qrRestante = montoQrTotal;
       let cortesiaRestante = montoCortesiaTotal;
+      const ventasLote = [];
       for (const item of productosARegistrar) {
         let montoQr = 0;
         let montoEfectivo = 0;
@@ -667,7 +670,7 @@ export default function Ventas() {
         const lineaTodaCortesia = esCortesia || (cortesiaLinea > 0 && item.total - cortesiaLinea < 0.005);
         const valorCortesiaLinea = esCortesia ? item.total : cortesiaLinea;
 
-        await registrarVenta({
+        ventasLote.push({
           fecha: fechaHoyISO(), cajera: aperturaActiva.cajera, comanda: form.comanda.trim(),
           barra: aperturaActiva.barra, evento: eventoActual?.nombre || "", eventoId: eventoActual?.id || "",
           mesero: form.mesero.trim(), productoId: item.productoId,
@@ -686,13 +689,21 @@ export default function Ventas() {
         });
       }
 
+      if (!loteRef.current) {
+        loteRef.current = `v${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+        intentosRef.current = 0;
+      }
+      intentosRef.current += 1;
+      await registrarVentas(ventasLote, loteRef.current, intentosRef.current > 1);
+      loteRef.current = null;
+
       setProductosComanda([]);
       setForm({ ...VACIO, cajera: aperturaActiva.cajera, barra: aperturaActiva.barra, mesero: "", comanda: "" });
       setEditandoPrecio(false);
       setPrecioEditado("");
     } catch (err) {
       console.error(err);
-      setError("No se pudo registrar la venta. Intenta de nuevo.");
+      setError("La conexión está lenta y no se pudo confirmar la venta. Pulsa «Registrar venta» otra vez: no se duplicará.");
     } finally {
       setEnviando(false);
     }

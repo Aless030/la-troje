@@ -4,7 +4,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
+  increment,
   onSnapshot,
   orderBy,
   query,
@@ -195,23 +197,57 @@ export function DataProvider({ children }) {
     return reales;
   }
 
-  // Un producto normal descuenta su cantidad; un trago (venta.consumo) descuenta
-  // cada ingrediente de su receta.
-  async function registrarVenta(venta) {
-    const ref = await addDoc(collection(db, "ventas"), {
-      ...venta,
-      creadoEn: serverTimestamp(),
-    });
-    const consumos =
-      Array.isArray(venta.consumo) && venta.consumo.length > 0
-        ? venta.consumo
-        : [{ productoId: venta.productoId, cantidad: venta.cantidad }];
-    const reales = await descontarStock(consumos, venta.barra);
-    // Si faltó stock y se descontó menos de lo pedido, se guarda lo real en la venta:
-    // así, al anular, se devuelve exactamente lo que salió y el inventario no se infla.
-    if (reales.some((r) => r.cantidad + 1e-9 < r.pedido)) {
-      await updateDoc(ref, { consumo: reales.map((r) => ({ productoId: r.productoId, cantidad: r.cantidad })) });
+  // Registra TODAS las líneas de una comanda en UNA sola operación atómica (lote):
+  // o se guardan todas las ventas con su descuento de inventario, o no se guarda nada.
+  // No lee ni espera transacciones (descuenta con increment), así aguanta mucha
+  // concurrencia sin "saturarse". Los ids de venta son fijos (loteId_0, loteId_1…):
+  // si hay que reintentar, no se duplican ni se descuenta dos veces el stock.
+  async function registrarVentas(lista, loteId, reintento = false) {
+    if (!lista || lista.length === 0) return;
+    const refs = lista.map((_, i) => doc(db, "ventas", `${loteId}_${i}`));
+    if (reintento) {
+      // Si el intento anterior sí llegó a guardarse, no se vuelve a escribir.
+      try {
+        const ya = await getDoc(refs[0]);
+        if (ya.exists()) return;
+      } catch (e) { /* sin conexión: se intenta guardar igual */ }
     }
+    const disponible = {}; // "productoId|campo" -> stock disponible restante (según pantalla)
+    const aDescontar = {}; // "productoId|campo" -> cantidad real a descontar
+    const batch = writeBatch(db);
+    lista.forEach((venta, i) => {
+      const campo = campoBarra(venta.barra);
+      const consumos =
+        Array.isArray(venta.consumo) && venta.consumo.length > 0
+          ? venta.consumo
+          : [{ productoId: venta.productoId, cantidad: venta.cantidad }];
+      const reales = [];
+      consumos.forEach((c) => {
+        if (!c.productoId) return;
+        const prod = productos.find((p) => p.id === c.productoId);
+        if (!prod) return;
+        const k = `${c.productoId}|${campo}`;
+        if (disponible[k] === undefined) disponible[k] = Number(prod[campo] || 0);
+        const pedido = Number(c.cantidad || 0);
+        const real = Math.round(Math.max(0, Math.min(pedido, disponible[k])) * 10000) / 10000;
+        disponible[k] = Math.max(0, disponible[k] - real);
+        aDescontar[k] = (aDescontar[k] || 0) + real;
+        reales.push({ productoId: c.productoId, cantidad: real });
+      });
+      // Se guarda lo realmente descontado: al anular se devuelve exactamente eso.
+      batch.set(refs[i], { ...venta, consumo: reales, creadoEn: serverTimestamp() });
+    });
+    Object.entries(aDescontar).forEach(([k, cant]) => {
+      if (cant <= 0) return;
+      const [pid, campo] = k.split("|");
+      batch.update(doc(db, "productos", pid), { [campo]: increment(-cant) });
+    });
+    await batch.commit();
+  }
+
+  // Compatibilidad: una sola venta.
+  async function registrarVenta(venta) {
+    await registrarVentas([venta], `v${Date.now()}${Math.random().toString(36).slice(2, 8)}`);
   }
 
   // Anula una o varias ventas (las líneas de una comanda): quedan marcadas como
@@ -485,6 +521,7 @@ export function DataProvider({ children }) {
     leerAnterioresA,
     borrarDocumentos,
     registrarVenta,
+    registrarVentas,
     anularVentas,
     registrarCierre,
     eliminarCierre,
